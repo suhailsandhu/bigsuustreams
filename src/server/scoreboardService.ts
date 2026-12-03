@@ -1,3 +1,5 @@
+import { exec } from 'child_process';
+import { promisify } from 'util';
 import type { 
   ScoreboardGame, ScoreboardResponse, GameSummaryResponse, CompetitorTeam, 
   TeamLeaderSummary, AthleteBoxscoreStat, GameLeadersDisplay, LeaderStatLine,
@@ -5,6 +7,9 @@ import type {
 } from '../types/scoreboard.ts';
 import { getBasketballStreams, getFootballStreams } from './streamService.ts';
 import { getTodayDateString } from '../utils/date.ts';
+
+const execAsync = promisify(exec);
+let espnUseTorUntil = 0;
 
 interface ScoreboardCache {
   data: ScoreboardResponse;
@@ -23,7 +28,26 @@ const ESPN_HEADERS: Record<string, string> = {
   'Origin': 'https://www.espn.com'
 };
 
+async function fetchEspnViaTor(url: string, timeoutSec: number = 12): Promise<{ data: any | null; ok: boolean }> {
+  try {
+    const safeUrl = url.replace(/"/g, '');
+    const cmd = `curl -s -m ${timeoutSec} -x socks5h://127.0.0.1:9050 -H "User-Agent: ${ESPN_HEADERS['User-Agent']}" -H "Accept: application/json, text/plain, */*" -H "Referer: https://www.espn.com/" "${safeUrl}"`;
+    const { stdout } = await execAsync(cmd, { maxBuffer: 10 * 1024 * 1024 });
+    if (!stdout || !stdout.trim().startsWith('{')) {
+      return { data: null, ok: false };
+    }
+    const data = JSON.parse(stdout);
+    return { data, ok: true };
+  } catch (err: any) {
+    console.warn(`[ESPN Tor] Fetch failed for ${url}:`, err?.message || err);
+    return { data: null, ok: false };
+  }
+}
+
 async function fetchEspnJson(url: string): Promise<{ data: any | null; ok: boolean }> {
+  if (Date.now() < espnUseTorUntil) {
+    return fetchEspnViaTor(url);
+  }
   try {
     const res = await fetch(url, {
       headers: ESPN_HEADERS,
@@ -31,13 +55,17 @@ async function fetchEspnJson(url: string): Promise<{ data: any | null; ok: boole
     });
     if (!res.ok) {
       console.warn(`[ESPN] ${res.status} ${res.statusText} for ${url}`);
+      if (res.status === 403 || res.status === 429) {
+        espnUseTorUntil = Date.now() + 10 * 60 * 1000;
+        return fetchEspnViaTor(url);
+      }
       return { data: null, ok: false };
     }
     const data = await res.json();
     return { data, ok: true };
   } catch (err: any) {
     console.warn(`[ESPN] Fetch failed for ${url}:`, err?.message || err);
-    return { data: null, ok: false };
+    return fetchEspnViaTor(url);
   }
 }
 
@@ -164,9 +192,8 @@ async function fetchGameLeadersForCard(eventId: string, isLiveOrPost: boolean, a
 
   try {
     const url = `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event=${eventId}`;
-    const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
-    if (!res.ok) return undefined;
-    const data: any = await res.json();
+    const { data, ok } = await fetchEspnJson(url);
+    if (!ok || !data) return undefined;
 
     if (isLiveOrPost && data.boxscore?.players) {
       // Extract top scorers for each team from boxscore
@@ -566,12 +593,10 @@ export async function getGameSummary(eventId: string): Promise<GameSummaryRespon
   }
 
   const url = `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event=${eventId}`;
-  const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
-  if (!res.ok) {
-    throw new Error(`ESPN summary returned HTTP ${res.status}`);
+  const { data, ok } = await fetchEspnJson(url);
+  if (!ok || !data) {
+    throw new Error('ESPN summary unavailable');
   }
-
-  const data: any = await res.json();
   const header = data.header || {};
   const comp = header.competitions?.[0] || {};
   const competitors = comp.competitors || [];
@@ -724,13 +749,8 @@ export async function getStandings(): Promise<ConferenceStandings[]> {
     return standingsCache.data;
   }
 
-  const res = await fetch('https://site.api.espn.com/apis/v2/sports/basketball/nba/standings', {
-    headers: ESPN_HEADERS,
-    signal: AbortSignal.timeout(10000)
-  });
-  if (!res.ok) throw new Error('Failed to fetch NBA standings');
-
-  const data: any = await res.json();
+  const { data, ok } = await fetchEspnJson('https://site.api.espn.com/apis/v2/sports/basketball/nba/standings');
+  if (!ok || !data) throw new Error('Failed to fetch NBA standings');
   const conferences: ConferenceStandings[] = (data.children || []).map((conf: any) => {
     const rawTeams = (conf.standings?.entries || []).map((entry: any) => {
       const statsMap: Record<string, string> = {};
@@ -1043,9 +1063,8 @@ export async function getNflGameSummary(eventId: string): Promise<GameSummaryRes
   }
 
   const url = `https://site.api.espn.com/apis/site/v2/sports/football/nfl/summary?event=${eventId}`;
-  const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
-  if (!res.ok) throw new Error(`ESPN NFL summary API returned status ${res.status}`);
-  const data: any = await res.json();
+  const { data, ok } = await fetchEspnJson(url);
+  if (!ok || !data) throw new Error('ESPN NFL summary API unavailable');
 
   const comp = data.header?.competitions?.[0] || {};
   const competitors = comp.competitors || [];

@@ -755,6 +755,10 @@ var StreamFreeProvider = class {
 };
 var activeStreamProvider = new StreamFreeProvider();
 
+// src/server/scoreboardService.ts
+import { exec as exec2 } from "child_process";
+import { promisify as promisify2 } from "util";
+
 // src/utils/date.ts
 function getTodayDateString() {
   const now = /* @__PURE__ */ new Date();
@@ -779,6 +783,8 @@ function getTodayDateString() {
 }
 
 // src/server/scoreboardService.ts
+var execAsync2 = promisify2(exec2);
+var espnUseTorUntil = 0;
 var scoreboardCache = /* @__PURE__ */ new Map();
 var summaryCache = /* @__PURE__ */ new Map();
 var standingsCache = null;
@@ -789,7 +795,25 @@ var ESPN_HEADERS = {
   "Referer": "https://www.espn.com/",
   "Origin": "https://www.espn.com"
 };
+async function fetchEspnViaTor(url, timeoutSec = 12) {
+  try {
+    const safeUrl = url.replace(/"/g, "");
+    const cmd = `curl -s -m ${timeoutSec} -x socks5h://127.0.0.1:9050 -H "User-Agent: ${ESPN_HEADERS["User-Agent"]}" -H "Accept: application/json, text/plain, */*" -H "Referer: https://www.espn.com/" "${safeUrl}"`;
+    const { stdout } = await execAsync2(cmd, { maxBuffer: 10 * 1024 * 1024 });
+    if (!stdout || !stdout.trim().startsWith("{")) {
+      return { data: null, ok: false };
+    }
+    const data = JSON.parse(stdout);
+    return { data, ok: true };
+  } catch (err) {
+    console.warn(`[ESPN Tor] Fetch failed for ${url}:`, err?.message || err);
+    return { data: null, ok: false };
+  }
+}
 async function fetchEspnJson(url) {
+  if (Date.now() < espnUseTorUntil) {
+    return fetchEspnViaTor(url);
+  }
   try {
     const res = await fetch(url, {
       headers: ESPN_HEADERS,
@@ -797,13 +821,17 @@ async function fetchEspnJson(url) {
     });
     if (!res.ok) {
       console.warn(`[ESPN] ${res.status} ${res.statusText} for ${url}`);
+      if (res.status === 403 || res.status === 429) {
+        espnUseTorUntil = Date.now() + 10 * 60 * 1e3;
+        return fetchEspnViaTor(url);
+      }
       return { data: null, ok: false };
     }
     const data = await res.json();
     return { data, ok: true };
   } catch (err) {
     console.warn(`[ESPN] Fetch failed for ${url}:`, err?.message || err);
-    return { data: null, ok: false };
+    return fetchEspnViaTor(url);
   }
 }
 function extractAbbrFromLogoOrName(logoUrl, name) {
@@ -907,9 +935,8 @@ async function fetchGameLeadersForCard(eventId, isLiveOrPost, awayAbbr, homeAbbr
   }
   try {
     const url = `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event=${eventId}`;
-    const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" } });
-    if (!res.ok) return void 0;
-    const data = await res.json();
+    const { data, ok } = await fetchEspnJson(url);
+    if (!ok || !data) return void 0;
     if (isLiveOrPost && data.boxscore?.players) {
       let awayLeader;
       let homeLeader;
@@ -1240,11 +1267,10 @@ async function getGameSummary(eventId) {
     return cached.data;
   }
   const url = `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event=${eventId}`;
-  const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" } });
-  if (!res.ok) {
-    throw new Error(`ESPN summary returned HTTP ${res.status}`);
+  const { data, ok } = await fetchEspnJson(url);
+  if (!ok || !data) {
+    throw new Error("ESPN summary unavailable");
   }
-  const data = await res.json();
   const header = data.header || {};
   const comp = header.competitions?.[0] || {};
   const competitors = comp.competitors || [];
@@ -1378,12 +1404,8 @@ async function getStandings() {
   if (standingsCache && now - standingsCache.timestamp < 3e5) {
     return standingsCache.data;
   }
-  const res = await fetch("https://site.api.espn.com/apis/v2/sports/basketball/nba/standings", {
-    headers: ESPN_HEADERS,
-    signal: AbortSignal.timeout(1e4)
-  });
-  if (!res.ok) throw new Error("Failed to fetch NBA standings");
-  const data = await res.json();
+  const { data, ok } = await fetchEspnJson("https://site.api.espn.com/apis/v2/sports/basketball/nba/standings");
+  if (!ok || !data) throw new Error("Failed to fetch NBA standings");
   const conferences = (data.children || []).map((conf) => {
     const rawTeams = (conf.standings?.entries || []).map((entry) => {
       const statsMap = {};
@@ -1645,9 +1667,8 @@ async function getNflGameSummary(eventId) {
     return cached.data;
   }
   const url = `https://site.api.espn.com/apis/site/v2/sports/football/nfl/summary?event=${eventId}`;
-  const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" } });
-  if (!res.ok) throw new Error(`ESPN NFL summary API returned status ${res.status}`);
-  const data = await res.json();
+  const { data, ok } = await fetchEspnJson(url);
+  if (!ok || !data) throw new Error("ESPN NFL summary API unavailable");
   const comp = data.header?.competitions?.[0] || {};
   const competitors = comp.competitors || [];
   const homeComp = competitors.find((c) => c.homeAway === "home") || competitors[0] || {};
@@ -4523,7 +4544,7 @@ app.post("/api/admin/deploy", async (req, res) => {
     message: "Deployment initiated. Website is updating screen activated."
   });
   setTimeout(() => {
-    import("child_process").then(({ exec: exec2 }) => {
+    import("child_process").then(({ exec: exec3 }) => {
       const deployScript = `
         export PATH=$PATH:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
         cd /var/www/bigsuustreams || cd /var/www/* || pwd
@@ -4534,7 +4555,7 @@ app.post("/api/admin/deploy", async (req, res) => {
         echo "[DEPLOY FINISHED GIT RESET] HEAD is now: $(git rev-parse --short HEAD)" >> /var/www/bigsuustreams/deploy.log 2>&1
         (pm2 restart all || pm2 restart bigsuustreams || pm2 restart server || true) >> /var/www/bigsuustreams/deploy.log 2>&1
       `;
-      exec2(deployScript, { shell: "/bin/bash" }, (error, stdout, stderr) => {
+      exec3(deployScript, { shell: "/bin/bash" }, (error, stdout, stderr) => {
         const logContent = `[${(/* @__PURE__ */ new Date()).toISOString()}] Exit: ${error?.code || 0}
 STDOUT:
 ${stdout}
