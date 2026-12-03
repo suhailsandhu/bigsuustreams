@@ -280,13 +280,12 @@ async function fetchManifestViaTor(m3u8Url, timeoutSec = 4) {
   }
   return null;
 }
-async function resolveViaTor(streamKey, sportCategory = "basketball", preferredQuality = "1080p", directSuffix = "", hintEmbedUrl = "", timeoutSec = 6) {
+async function resolveViaTor(streamKey, sportCategory = "basketball", preferredQuality = "1080p", directSuffix = "", hintEmbedUrl = "", timeoutSec = 3) {
   if (process.platform !== "linux") return null;
   try {
     const catCandidates = sportCategory === "football" ? ["football", "basketball"] : ["basketball", "football"];
-    const sufCandidates = Array.from(/* @__PURE__ */ new Set([directSuffix, preferredQuality, "1080p", "1080p2", "720p", "720p2", ""])).filter((s) => s !== void 0);
+    const sufCandidates = Array.from(/* @__PURE__ */ new Set([directSuffix, preferredQuality, "1080p", "720p", "1080p2"])).filter(Boolean);
     let tokens = null;
-    let foundCat = sportCategory;
     if (hintEmbedUrl) {
       try {
         const embedCmd = `curl -s -m ${timeoutSec} -x socks5h://127.0.0.1:9050 -H "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" -H "Accept: text/html,*/*" "${hintEmbedUrl}"`;
@@ -316,7 +315,6 @@ async function resolveViaTor(streamKey, sportCategory = "basketball", preferredQ
                 const jsonEnd = html.indexOf("};", jsonStart) + 1;
                 if (jsonStart !== -1 && jsonEnd > jsonStart) {
                   tokens = JSON.parse(html.substring(jsonStart, jsonEnd));
-                  foundCat = cat;
                   break embedLoop;
                 }
               }
@@ -328,15 +326,15 @@ async function resolveViaTor(streamKey, sportCategory = "basketball", preferredQ
     if (!tokens) return null;
     let sName = "externalcdn";
     try {
-      const keyCmd = `curl -s -m 3 -x socks5h://127.0.0.1:9050 "https://strmfree.st/get-stream-key/${streamKey}"`;
-      const { stdout: keyOut } = await execAsync(keyCmd, { timeout: 4e3 });
+      const keyCmd = `curl -s -m 2 -x socks5h://127.0.0.1:9050 "https://strmfree.st/get-stream-key/${streamKey}"`;
+      const { stdout: keyOut } = await execAsync(keyCmd, { timeout: 3e3 });
       const keyData = JSON.parse(keyOut);
       if (keyData?.server_name) sName = keyData.server_name;
     } catch {
     }
     const detectedPrefix = sName === "externalcdn" ? "/live-externalcdn/" : sName !== "origin" ? "/live-cdn/" : "/live/";
     const candidatePrefixes = Array.from(/* @__PURE__ */ new Set([detectedPrefix, "/live-externalcdn/", "/live-cdn/", "/live/"]));
-    const candidateQualities = Array.from(/* @__PURE__ */ new Set([directSuffix, preferredQuality, "1080p", "1080p2", "720p", "720p2", "2160p"])).filter(Boolean);
+    const candidateQualities = Array.from(/* @__PURE__ */ new Set([directSuffix, preferredQuality, "1080p", "720p", "1080p2"])).filter(Boolean);
     for (const testPrefix of candidatePrefixes) {
       for (const testSuf of candidateQualities) {
         const qKey = testSuf.replace(/\d+$/, "");
@@ -344,7 +342,7 @@ async function resolveViaTor(streamKey, sportCategory = "basketball", preferredQ
         if (!p) continue;
         const qStr = `?_t=${p._t}&_e=${p._e}&_n=${p._n}`;
         const m3u8Url = `https://strmfree.st${testPrefix}${streamKey}${testSuf}/index.m3u8${qStr}`;
-        const txt = await fetchManifestViaTor(m3u8Url, 4);
+        const txt = await fetchManifestViaTor(m3u8Url, 3);
         if (txt && txt.includes("#EXTM3U")) {
           return {
             rawM3u8Text: txt,
@@ -383,7 +381,7 @@ async function resolveHlsStream(streamKey, requestedQuality = "1080p", sportCate
     const now = Date.now();
     const cacheKey = `${streamKey}:${quality}`;
     const cachedTarget = tokenCacheMap.get(cacheKey);
-    if (cachedTarget && cachedTarget.resolvedHls && now - (cachedTarget.lastM3u8Time || 0) < 2500) {
+    if (cachedTarget && cachedTarget.resolvedHls && now - (cachedTarget.lastM3u8Time || 0) < 900) {
       return cachedTarget.resolvedHls;
     }
     if (cachedTarget && cachedTarget.expires > now && Object.keys(cachedTarget.tokens).length > 0 && !cachedTarget.isExternal) {
@@ -394,7 +392,7 @@ async function resolveHlsStream(streamKey, requestedQuality = "1080p", sportCate
       activeVariantSuffix = cachedTarget.activeVariantSuffix || quality;
       isExternal = false;
       const qKey2 = activeVariantSuffix.replace(/\d+$/, "");
-      const p2 = tokens[qKey2] || tokens[quality] || tokens["1080p"] || Object.values(tokens)[0];
+      const p2 = tokens[qKey2] || tokens[quality] || Object.values(tokens)[0];
       const qStr2 = p2 ? `?_t=${p2._t}&_e=${p2._e}&_n=${p2._n}` : "";
       const v = `${streamKey}${activeVariantSuffix}`;
       const fastUrl = `${workingHost}${pathPrefix}${v}/index.m3u8${qStr2}`;
@@ -405,7 +403,7 @@ async function resolveHlsStream(streamKey, requestedQuality = "1080p", sportCate
         }
         if (!txt) {
           const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 2500);
+          const timeoutId = setTimeout(() => controller.abort(), 5e3);
           const res = await fetch(fastUrl, {
             signal: controller.signal,
             headers: {
@@ -429,20 +427,20 @@ async function resolveHlsStream(streamKey, requestedQuality = "1080p", sportCate
       }
     }
     if (!rawM3u8Text && !isExternal) {
-      let discoveredSuffix2 = "";
-      let discoveredEmbedUrl2 = "";
+      let discoveredSuffix = "";
+      let discoveredEmbedUrl = "";
       try {
         const sourcesData = await getSourcesByKey(streamKey).catch(() => null);
         if (sourcesData && Array.isArray(sourcesData.sources) && sourcesData.sources.length > 0) {
           const liveSource = sourcesData.sources.find((s) => s.live === true || s.is_live === true) || sourcesData.sources[0];
           if (liveSource && liveSource.url) {
-            discoveredEmbedUrl2 = liveSource.url;
+            discoveredEmbedUrl = liveSource.url;
             const parsedSourceUrl = new URL(liveSource.url);
             const sourceOrigin = parsedSourceUrl.origin;
             const pathParts = parsedSourceUrl.pathname.split("/");
             const fullSlug = pathParts.pop() || "";
             const directSuffix = fullSlug.replace(streamKey, "") || "1080p";
-            discoveredSuffix2 = directSuffix;
+            discoveredSuffix = directSuffix;
             const [embedRes, keyRes] = await Promise.all([
               fetch(liveSource.url, {
                 headers: {
@@ -513,7 +511,7 @@ async function resolveHlsStream(streamKey, requestedQuality = "1080p", sportCate
         console.warn(`[StreamService] Direct discovery notice for ${streamKey}:`, err?.message);
       }
       if (!rawM3u8Text && !isExternal && process.platform === "linux") {
-        const torRes = await resolveViaTor(streamKey, sportCategory, quality, discoveredSuffix2, discoveredEmbedUrl2);
+        const torRes = await resolveViaTor(streamKey, sportCategory, quality, discoveredSuffix, discoveredEmbedUrl);
         if (torRes) {
           tokens = torRes.tokens;
           workingHost = torRes.workingHost;
@@ -613,7 +611,7 @@ async function resolveHlsStream(streamKey, requestedQuality = "1080p", sportCate
       }
       if (!foundWorkingFeed && !rawM3u8Text && !isExternal && process.platform === "linux") {
         const altCategory = sportCategory === "football" ? "basketball" : "football";
-        const torRes = await resolveViaTor(streamKey, altCategory, quality, discoveredSuffix, discoveredEmbedUrl);
+        const torRes = await resolveViaTor(streamKey, altCategory, quality, activeVariantSuffix);
         if (torRes) {
           tokens = torRes.tokens;
           workingHost = torRes.workingHost;
@@ -654,6 +652,7 @@ async function resolveHlsStream(streamKey, requestedQuality = "1080p", sportCate
     const backupBaseUrls = backupHosts.map((h) => `${h}${pathPrefix}${variant}/`);
     const existingRecord = streamTargetMap.get(streamHash);
     const segmentMap = existingRecord?.segmentMap || /* @__PURE__ */ new Map();
+    const orderedSegments = [];
     const m3u8Text = rawM3u8Text.split("\n").map((line) => {
       const trimmed = line.trim();
       if (!trimmed) return line;
@@ -683,13 +682,19 @@ async function resolveHlsStream(streamKey, requestedQuality = "1080p", sportCate
           fullSegmentUrl = `${baseUrl}${fullSegmentUrl}${qStr && !fullSegmentUrl.includes("?") ? qStr : ""}`;
         }
       }
-      if (fullSegmentUrl.includes("strmfree") && fullSegmentUrl.startsWith("https://cdn")) {
+      if ((fullSegmentUrl.includes("strmfree") || fullSegmentUrl.includes("streamfree")) && fullSegmentUrl.startsWith("https://cdn")) {
         fullSegmentUrl = fullSegmentUrl.replace("https://", "http://");
       }
       const segKey = trimmed.split("?")[0].split("/").pop()?.replace(/[^a-zA-Z0-9_.-]/g, "") || "chunk.ts";
       segmentMap.set(segKey, fullSegmentUrl);
+      orderedSegments.push(segKey);
       return `/api/stream/chunk/${streamHash}/${segKey}`;
     }).join("\n");
+    while (segmentMap.size > 150) {
+      const oldestKey = segmentMap.keys().next().value;
+      if (oldestKey === void 0) break;
+      segmentMap.delete(oldestKey);
+    }
     streamTargetMap.set(streamHash, {
       baseUrl,
       backupBaseUrls,
@@ -699,7 +704,8 @@ async function resolveHlsStream(streamKey, requestedQuality = "1080p", sportCate
       qStr,
       expires: Date.now() + 36e5,
       // 1 hour validity
-      segmentMap
+      segmentMap,
+      orderedSegments
     });
     const result = {
       isExternal: false,
@@ -725,7 +731,8 @@ async function resolveHlsStream(streamKey, requestedQuality = "1080p", sportCate
     return result;
   })();
   inflightResolutions.set(inflightKey, resolvePromise);
-  resolvePromise.finally(() => {
+  resolvePromise.catch(() => {
+  }).finally(() => {
     inflightResolutions.delete(inflightKey);
   });
   return resolvePromise;
@@ -775,6 +782,117 @@ function getTodayDateString() {
 var scoreboardCache = /* @__PURE__ */ new Map();
 var summaryCache = /* @__PURE__ */ new Map();
 var standingsCache = null;
+var ESPN_HEADERS = {
+  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  "Accept": "application/json, text/plain, */*",
+  "Accept-Language": "en-US,en;q=0.9",
+  "Referer": "https://www.espn.com/",
+  "Origin": "https://www.espn.com"
+};
+async function fetchEspnJson(url) {
+  try {
+    const res = await fetch(url, {
+      headers: ESPN_HEADERS,
+      signal: AbortSignal.timeout(1e4)
+    });
+    if (!res.ok) {
+      console.warn(`[ESPN] ${res.status} ${res.statusText} for ${url}`);
+      return { data: null, ok: false };
+    }
+    const data = await res.json();
+    return { data, ok: true };
+  } catch (err) {
+    console.warn(`[ESPN] Fetch failed for ${url}:`, err?.message || err);
+    return { data: null, ok: false };
+  }
+}
+function extractAbbrFromLogoOrName(logoUrl, name) {
+  const match = (logoUrl || "").match(/\/scoreboard\/([a-z0-9]+)\.png/i);
+  if (match?.[1]) return match[1].toUpperCase();
+  const words = (name || "").trim().split(/\s+/);
+  const last = words[words.length - 1] || name || "TBD";
+  return last.slice(0, 3).toUpperCase();
+}
+function buildFallbackGamesFromStreams(streamsList, league) {
+  const defaultColor = league === "NBA" ? "#f97316" : "#013369";
+  return streamsList.filter((s) => {
+    const streamLeague = String(s.league || "").toUpperCase();
+    if (streamLeague !== league) return false;
+    return Boolean(s.team1?.name && s.team2?.name);
+  }).map((s) => {
+    const awayName = s.team1?.name || "Away Team";
+    const homeName = s.team2?.name || "Home Team";
+    const awayLogo = s.team1?.logo || "";
+    const homeLogo = s.team2?.logo || "";
+    const awayAbbr = extractAbbrFromLogoOrName(awayLogo, awayName);
+    const homeAbbr = extractAbbrFromLogoOrName(homeLogo, homeName);
+    const isLive = Boolean(
+      s.is_live || s.status === "live" || Array.isArray(s.live_sources) && s.live_sources.length > 0
+    );
+    const state = s.status === "ended" ? "post" : isLive ? "in" : "pre";
+    const gameDate = s.match_timestamp ? new Date(s.match_timestamp * 1e3) : /* @__PURE__ */ new Date();
+    let displayDetail = state === "post" ? "Final" : isLive ? "LIVE" : "Upcoming";
+    if (state === "pre") {
+      try {
+        displayDetail = gameDate.toLocaleTimeString("en-US", {
+          timeZone: "America/New_York",
+          hour: "numeric",
+          minute: "2-digit",
+          hour12: true
+        }) + " ET";
+      } catch {
+        displayDetail = "Upcoming";
+      }
+    }
+    const streamKey = s.stream_key || `${slugify(awayName)}-vs-${slugify(homeName)}`;
+    const awayTeam = {
+      id: `${league.toLowerCase()}-away-${slugify(awayName)}`,
+      name: awayName.split(/\s+/).pop() || awayName,
+      displayName: awayName,
+      shortDisplayName: awayName.split(/\s+/).pop() || awayName,
+      abbreviation: awayAbbr,
+      logo: awayLogo,
+      color: defaultColor,
+      score: 0
+    };
+    const homeTeam = {
+      id: `${league.toLowerCase()}-home-${slugify(homeName)}`,
+      name: homeName.split(/\s+/).pop() || homeName,
+      displayName: homeName,
+      shortDisplayName: homeName.split(/\s+/).pop() || homeName,
+      abbreviation: homeAbbr,
+      logo: homeLogo,
+      color: defaultColor,
+      score: 0
+    };
+    return {
+      id: String(s.id || streamKey),
+      espnId: "",
+      date: gameDate.toISOString(),
+      name: `${awayName} at ${homeName}`,
+      shortName: `${awayAbbr} @ ${homeAbbr}`,
+      league,
+      status: {
+        state,
+        detail: displayDetail,
+        shortDetail: displayDetail,
+        isLive,
+        period: isLive ? 1 : 0,
+        clock: ""
+      },
+      awayTeam,
+      homeTeam,
+      stream: {
+        available: true,
+        isLive,
+        streamKey,
+        qualities: ["1080p", "720p", "2160p"],
+        viewers: s.viewers || 0,
+        streamData: s
+      }
+    };
+  });
+}
 function normalizeName(str) {
   return (str || "").toLowerCase().replace(/[^a-z0-9]/g, "");
 }
@@ -899,12 +1017,14 @@ async function getScoreboard(dateStr) {
   const espnNbaUrl = `https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=${targetDate}`;
   let nbaEvents = [];
   let streamsList = [];
+  let espnOk = false;
   try {
     const [nbaRes, streamData] = await Promise.all([
-      fetch(espnNbaUrl, { headers: { "User-Agent": "Mozilla/5.0" } }).then((r) => r.ok ? r.json() : { events: [] }).catch(() => ({ events: [] })),
+      fetchEspnJson(espnNbaUrl),
       getBasketballStreams().catch(() => ({ streams: [] }))
     ]);
-    nbaEvents = nbaRes.events || [];
+    espnOk = nbaRes.ok;
+    nbaEvents = nbaRes.data?.events || [];
     streamsList = streamData.streams || [];
   } catch (err) {
     console.warn("Scoreboard fetch error:", err.message);
@@ -1077,6 +1197,13 @@ async function getScoreboard(dateStr) {
       stream: streamInfo
     };
   }));
+  if (games.length === 0 && isToday && streamsList.length > 0) {
+    const fallbackGames = buildFallbackGamesFromStreams(streamsList, "NBA");
+    if (fallbackGames.length > 0) {
+      console.warn(`[Scoreboard] ESPN returned 0 NBA events (ok=${espnOk}); serving ${fallbackGames.length} games from stream feed.`);
+      games.push(...fallbackGames);
+    }
+  }
   games.sort((a, b) => {
     if (a.status.state === "post" && b.status.state !== "post") return -1;
     if (a.status.state !== "post" && b.status.state === "post") return 1;
@@ -1101,7 +1228,9 @@ async function getScoreboard(dateStr) {
     liveCount: games.filter((g) => g.status.isLive).length,
     fromCache: false
   };
-  scoreboardCache.set(targetDate, { data: response, timestamp: now });
+  if (espnOk || games.length > 0) {
+    scoreboardCache.set(targetDate, { data: response, timestamp: now });
+  }
   return response;
 }
 async function getGameSummary(eventId) {
@@ -1250,7 +1379,8 @@ async function getStandings() {
     return standingsCache.data;
   }
   const res = await fetch("https://site.api.espn.com/apis/v2/sports/basketball/nba/standings", {
-    headers: { "User-Agent": "Mozilla/5.0" }
+    headers: ESPN_HEADERS,
+    signal: AbortSignal.timeout(1e4)
   });
   if (!res.ok) throw new Error("Failed to fetch NBA standings");
   const data = await res.json();
@@ -1323,12 +1453,14 @@ async function getNflScoreboard(dateStr) {
   const espnNflUrl = dateStr ? `https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates=${targetDate}` : `https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard`;
   let nflEvents = [];
   let streamsList = [];
+  let espnOk = false;
   try {
     const [nflRes, streamData] = await Promise.all([
-      fetch(espnNflUrl, { headers: { "User-Agent": "Mozilla/5.0" } }).then((r) => r.ok ? r.json() : { events: [] }).catch(() => ({ events: [] })),
+      fetchEspnJson(espnNflUrl),
       getFootballStreams().catch(() => ({ streams: [] }))
     ]);
-    nflEvents = nflRes.events || [];
+    espnOk = nflRes.ok;
+    nflEvents = nflRes.data?.events || [];
     streamsList = streamData.streams || [];
   } catch (err) {
     console.warn("NFL Scoreboard fetch error:", err.message);
@@ -1477,6 +1609,13 @@ async function getNflScoreboard(dateStr) {
       stream: streamInfo
     };
   });
+  if (games.length === 0 && isToday && streamsList.length > 0) {
+    const fallbackGames = buildFallbackGamesFromStreams(streamsList, "NFL");
+    if (fallbackGames.length > 0) {
+      console.warn(`[Scoreboard] ESPN returned 0 NFL events (ok=${espnOk}); serving ${fallbackGames.length} games from stream feed.`);
+      games.push(...fallbackGames);
+    }
+  }
   const parsedYear = targetDate.slice(0, 4);
   const parsedMonth = targetDate.slice(4, 6);
   const parsedDay = targetDate.slice(6, 8);
@@ -1494,7 +1633,9 @@ async function getNflScoreboard(dateStr) {
     liveCount: games.filter((g) => g.status.isLive).length,
     fromCache: false
   };
-  nflScoreboardCache.set(targetDate, { data: result, timestamp: now });
+  if (espnOk || games.length > 0) {
+    nflScoreboardCache.set(targetDate, { data: result, timestamp: now });
+  }
   return result;
 }
 async function getNflGameSummary(eventId) {
@@ -3127,9 +3268,9 @@ var AutonomousWatchdog = class {
         this.pregameWatchlist.set(g.streamKey, watchItem);
       }
       watchItem.minutesUntilStart = diffMinutes;
-      const shouldPrepare = diffMinutes <= 35;
+      const shouldPrepare = diffMinutes <= 45 || g.isLive;
       const timeSinceLastCheck = now - watchItem.lastCheckedAt;
-      const minInterval = watchItem.status === "ready" ? 9e5 : 3e5;
+      const minInterval = g.isLive ? 6e4 : watchItem.status === "ready" ? 18e4 : 12e4;
       if (shouldPrepare && timeSinceLastCheck > minInterval) {
         watchItem.lastCheckedAt = now;
         const sportCategory = g.sport === "nfl" ? "football" : "basketball";
@@ -3773,8 +3914,7 @@ async function handleHls(req, res) {
       }).join("\n");
     }
     const chunkLines = hls.m3u8Text.split("\n").map((l) => l.trim()).filter((l) => l.startsWith("/api/stream/chunk/"));
-    const targetChunks = chunkLines.slice(-3);
-    for (const chunkLine of targetChunks) {
+    for (const chunkLine of chunkLines) {
       const parts = chunkLine.split("/");
       const chunkHash = parts[4];
       const chunkSeg = parts[5];
@@ -3810,7 +3950,11 @@ function cleanTsBuffer(rawBuf) {
       break;
     }
   }
-  return syncOffset >= 0 ? rawBuf.subarray(syncOffset) : rawBuf;
+  if (syncOffset >= 0) {
+    const validLen = Math.floor((rawBuf.length - syncOffset) / 188) * 188;
+    return rawBuf.subarray(syncOffset, syncOffset + validLen);
+  }
+  return rawBuf;
 }
 var CHUNK_CACHE_LIMIT_BYTES = 256 * 1024 * 1024;
 var currentCacheBytes = 0;
@@ -3880,20 +4024,24 @@ async function fetchChunkBuffer(hash, segment) {
         }
       }
       let upstreamRes = null;
+      const fetchWithTimeout = async (url, hdrs, headerTimeoutMs = 8e3) => {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), headerTimeoutMs);
+        const r = await fetch(url, {
+          signal: controller.signal,
+          headers: hdrs
+        });
+        clearTimeout(timeoutId);
+        return r;
+      };
       try {
         const parsed = new URL(targetUrl);
         const hostOrigin = parsed.origin;
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 6e3);
-        const r = await fetch(targetUrl, {
-          signal: controller.signal,
-          headers: {
-            "Referer": record.embedUrl || hostOrigin,
-            "Origin": hostOrigin,
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-          }
-        });
-        clearTimeout(timeoutId);
+        const r = await fetchWithTimeout(targetUrl, {
+          "Referer": record.embedUrl || hostOrigin,
+          "Origin": hostOrigin,
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        }, 8e3);
         const cType = r.headers.get("content-type") || "";
         if (r.ok && !cType.includes("text/html") && !cType.includes("application/json")) {
           upstreamRes = r;
@@ -3904,17 +4052,11 @@ async function fetchChunkBuffer(hash, segment) {
             const httpUrl = targetUrl.replace("https://", "http://");
             const parsed = new URL(httpUrl);
             const hostOrigin = parsed.origin;
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 5e3);
-            const r = await fetch(httpUrl, {
-              signal: controller.signal,
-              headers: {
-                "Referer": record.embedUrl || hostOrigin,
-                "Origin": hostOrigin,
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-              }
-            });
-            clearTimeout(timeoutId);
+            const r = await fetchWithTimeout(httpUrl, {
+              "Referer": record.embedUrl || hostOrigin,
+              "Origin": hostOrigin,
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            }, 8e3);
             const cType = r.headers.get("content-type") || "";
             if (r.ok && !cType.includes("text/html") && !cType.includes("application/json")) {
               upstreamRes = r;
@@ -3925,17 +4067,11 @@ async function fetchChunkBuffer(hash, segment) {
       }
       if ((!upstreamRes || !upstreamRes.ok) && directSfUrl) {
         try {
-          const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 6e3);
-          const rSf = await fetch(directSfUrl, {
-            signal: controller.signal,
-            headers: {
-              "Referer": "https://strmfree.st",
-              "Origin": "https://strmfree.st",
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            }
-          });
-          clearTimeout(timeoutId);
+          const rSf = await fetchWithTimeout(directSfUrl, {
+            "Referer": "https://strmfree.st",
+            "Origin": "https://strmfree.st",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          }, 8e3);
           const cType = rSf.headers.get("content-type") || "";
           if (rSf.ok && !cType.includes("text/html") && !cType.includes("application/json")) {
             upstreamRes = rSf;
@@ -3951,17 +4087,11 @@ async function fetchChunkBuffer(hash, segment) {
         }));
         for (const cand of candidateUrls) {
           try {
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 4e3);
-            const r = await fetch(cand.url, {
-              signal: controller.signal,
-              headers: {
-                "Referer": cand.host,
-                "Origin": cand.host,
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-              }
-            });
-            clearTimeout(timeoutId);
+            const r = await fetchWithTimeout(cand.url, {
+              "Referer": cand.host,
+              "Origin": cand.host,
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            }, 6e3);
             const cType = r.headers.get("content-type") || "";
             if (r.ok && !cType.includes("text/html") && !cType.includes("application/json")) {
               upstreamRes = r;
@@ -3974,7 +4104,10 @@ async function fetchChunkBuffer(hash, segment) {
       if (!upstreamRes || !upstreamRes.ok) {
         return null;
       }
-      const arrayBuf = await upstreamRes.arrayBuffer();
+      const arrayBuf = await Promise.race([
+        upstreamRes.arrayBuffer(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("Chunk body timeout")), 15e3))
+      ]);
       const rawBuf = Buffer.from(arrayBuf);
       const cleanBuf = cleanTsBuffer(rawBuf);
       putCachedChunk(cacheKey, cleanBuf, 6e4);
@@ -4020,7 +4153,17 @@ async function handleChunkProxy(req, res) {
     if (!chunkResult || !chunkResult.buffer) {
       return res.status(502).send("Chunk fetch failed across all failover mirrors");
     }
-    const nextSeg = getNextSegmentName(segment);
+    const record = streamTargetMap.get(hash);
+    let nextSeg = null;
+    if (record?.orderedSegments?.length) {
+      const idx = record.orderedSegments.indexOf(segment);
+      if (idx >= 0 && idx + 1 < record.orderedSegments.length) {
+        nextSeg = record.orderedSegments[idx + 1];
+      }
+    }
+    if (!nextSeg) {
+      nextSeg = getNextSegmentName(segment);
+    }
     if (nextSeg) {
       const nextKey = `${hash}:${nextSeg}`;
       if (!chunkCache.has(nextKey) && !inflightChunks.has(nextKey)) {

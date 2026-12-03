@@ -416,14 +416,12 @@ async function handleHls(req, res) {
       }).join('\n');
     }
 
-    // Pre-buffer active live-edge chunks into server RAM immediately for 0ms initial play response
+    // Pre-buffer all playlist chunks into server RAM immediately so initial & next chunks serve in <2ms
     const chunkLines = hls.m3u8Text.split('\n')
       .map(l => l.trim())
       .filter(l => l.startsWith('/api/stream/chunk/'));
     
-    // Live players play near the live edge (last 2-3 chunks in the playlist)
-    const targetChunks = chunkLines.slice(-3);
-    for (const chunkLine of targetChunks) {
+    for (const chunkLine of chunkLines) {
       const parts = chunkLine.split('/');
       const chunkHash = parts[4];
       const chunkSeg = parts[5];
@@ -462,7 +460,12 @@ function cleanTsBuffer(rawBuf) {
       break;
     }
   }
-  return syncOffset >= 0 ? rawBuf.subarray(syncOffset) : rawBuf;
+  if (syncOffset >= 0) {
+    const validLen = Math.floor((rawBuf.length - syncOffset) / 188) * 188;
+    return rawBuf.subarray(syncOffset, syncOffset + validLen);
+  }
+  // If no MPEG-TS sync bytes were found (e.g. fMP4 / init.mp4), return untouched
+  return rawBuf;
 }
 
 function createTsCleanStream() {
@@ -603,20 +606,25 @@ async function fetchChunkBuffer(hash, segment) {
       }
 
       let upstreamRes = null;
+      const fetchWithTimeout = async (url, hdrs, headerTimeoutMs = 8000) => {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), headerTimeoutMs);
+        const r = await fetch(url, {
+          signal: controller.signal,
+          headers: hdrs
+        });
+        clearTimeout(timeoutId);
+        return r;
+      };
+
       try {
         const parsed = new URL(targetUrl);
         const hostOrigin = parsed.origin;
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 6000);
-        const r = await fetch(targetUrl, {
-          signal: controller.signal,
-          headers: {
-            'Referer': record.embedUrl || hostOrigin,
-            'Origin': hostOrigin,
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-          }
-        });
-        clearTimeout(timeoutId);
+        const r = await fetchWithTimeout(targetUrl, {
+          'Referer': record.embedUrl || hostOrigin,
+          'Origin': hostOrigin,
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+        }, 8000);
         const cType = r.headers.get('content-type') || '';
         if (r.ok && !cType.includes('text/html') && !cType.includes('application/json')) {
           upstreamRes = r;
@@ -628,17 +636,11 @@ async function fetchChunkBuffer(hash, segment) {
             const httpUrl = targetUrl.replace('https://', 'http://');
             const parsed = new URL(httpUrl);
             const hostOrigin = parsed.origin;
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 5000);
-            const r = await fetch(httpUrl, {
-              signal: controller.signal,
-              headers: {
-                'Referer': record.embedUrl || hostOrigin,
-                'Origin': hostOrigin,
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-              }
-            });
-            clearTimeout(timeoutId);
+            const r = await fetchWithTimeout(httpUrl, {
+              'Referer': record.embedUrl || hostOrigin,
+              'Origin': hostOrigin,
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+            }, 8000);
             const cType = r.headers.get('content-type') || '';
             if (r.ok && !cType.includes('text/html') && !cType.includes('application/json')) {
               upstreamRes = r;
@@ -649,17 +651,11 @@ async function fetchChunkBuffer(hash, segment) {
 
       if ((!upstreamRes || !upstreamRes.ok) && directSfUrl) {
         try {
-          const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 6000);
-          const rSf = await fetch(directSfUrl, {
-            signal: controller.signal,
-            headers: {
-              'Referer': 'https://strmfree.st',
-              'Origin': 'https://strmfree.st',
-              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-            }
-          });
-          clearTimeout(timeoutId);
+          const rSf = await fetchWithTimeout(directSfUrl, {
+            'Referer': 'https://strmfree.st',
+            'Origin': 'https://strmfree.st',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+          }, 8000);
           const cType = rSf.headers.get('content-type') || '';
           if (rSf.ok && !cType.includes('text/html') && !cType.includes('application/json')) {
             upstreamRes = rSf;
@@ -676,17 +672,11 @@ async function fetchChunkBuffer(hash, segment) {
 
         for (const cand of candidateUrls) {
           try {
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 4000);
-            const r = await fetch(cand.url, {
-              signal: controller.signal,
-              headers: {
-                'Referer': cand.host,
-                'Origin': cand.host,
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-              }
-            });
-            clearTimeout(timeoutId);
+            const r = await fetchWithTimeout(cand.url, {
+              'Referer': cand.host,
+              'Origin': cand.host,
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+            }, 6000);
             const cType = r.headers.get('content-type') || '';
             if (r.ok && !cType.includes('text/html') && !cType.includes('application/json')) {
               upstreamRes = r;
@@ -700,7 +690,10 @@ async function fetchChunkBuffer(hash, segment) {
         return null;
       }
 
-      const arrayBuf = await upstreamRes.arrayBuffer();
+      const arrayBuf = await Promise.race([
+        upstreamRes.arrayBuffer(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Chunk body timeout')), 15000))
+      ]);
       const rawBuf = Buffer.from(arrayBuf);
       const cleanBuf = cleanTsBuffer(rawBuf);
       putCachedChunk(cacheKey, cleanBuf, 60000);
@@ -753,8 +746,18 @@ async function handleChunkProxy(req, res) {
       return res.status(502).send('Chunk fetch failed across all failover mirrors');
     }
 
-    // Predictive Next-Segment Pre-fetching: Eliminates buffer starvation
-    const nextSeg = getNextSegmentName(segment);
+    // Predictive Next-Segment Pre-fetching: works for both hashed and numbered segment names
+    const record = streamTargetMap.get(hash);
+    let nextSeg = null;
+    if (record?.orderedSegments?.length) {
+      const idx = record.orderedSegments.indexOf(segment);
+      if (idx >= 0 && idx + 1 < record.orderedSegments.length) {
+        nextSeg = record.orderedSegments[idx + 1];
+      }
+    }
+    if (!nextSeg) {
+      nextSeg = getNextSegmentName(segment);
+    }
     if (nextSeg) {
       const nextKey = `${hash}:${nextSeg}`;
       if (!chunkCache.has(nextKey) && !inflightChunks.has(nextKey)) {

@@ -49,47 +49,8 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet" />
-
-    <!-- Open-Source Privacy Analytics (Umami Cloud / Self-Hosted) -->
-    <script>
-      (function() {
-        try {
-          function injectUmami(id, host) {
-            if (!id || document.querySelector('script[data-bss-umami="true"]')) return;
-            var s = document.createElement('script');
-            s.defer = true;
-            s.src = host || 'https://cloud.umami.is/script.js';
-            s.setAttribute('data-website-id', id);
-            s.setAttribute('data-auto-track', 'true');
-            s.setAttribute('data-bss-umami', 'true');
-            s.onerror = function() {};
-            document.head.appendChild(s);
-          }
-
-          var localId = localStorage.getItem('bss_umami_website_id') || localStorage.getItem('bigsuu_umami_id');
-          var localHost = localStorage.getItem('bss_umami_host') || 'https://cloud.umami.is/script.js';
-          if (localId) {
-            injectUmami(localId, localHost);
-          }
-
-          // Fetch server-wide configuration so EVERY visitor gets tracked
-          fetch('/api/analytics/config')
-            .then(function(res) { return res.json(); })
-            .then(function(cfg) {
-              if (cfg && cfg.umamiWebsiteId) {
-                try {
-                  localStorage.setItem('bss_umami_website_id', cfg.umamiWebsiteId);
-                  if (cfg.umamiHost) localStorage.setItem('bss_umami_host', cfg.umamiHost);
-                } catch(e) {}
-                injectUmami(cfg.umamiWebsiteId, cfg.umamiHost || localHost);
-              }
-            })
-            .catch(function() {});
-        } catch(e) {}
-      })();
-    </script>
-    <script type="module" crossorigin src="/assets/index-Dczdihtk.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-D8mzAtkk.css">
+    <script type="module" crossorigin src="/assets/index-BYMA-i6O.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-DHNpLxSo.css">
     <script type="module">import'data:text/javascript,if(!import.meta.resolve)throw Error("import.meta.resolve not supported")';import.meta.url;import("_").catch(()=>1);(async function*(){})().next();window.__vite_is_modern_browser=true</script>
     <script type="module">!function(){if(window.__vite_is_modern_browser)return;console.warn("vite: loading legacy chunks, syntax error above and the same error below should be ignored");var e=document.getElementById("vite-legacy-polyfill"),n=document.createElement("script");n.src=e.src,n.onload=function(){System.import(document.getElementById('vite-legacy-entry').getAttribute('data-src'))},document.body.appendChild(n)}();</script>
   </head>
@@ -154,6 +115,6 @@
     </script>
     <script nomodule>!function(){var e=document,t=e.createElement("script");if(!("noModule"in t)&&"onbeforeload"in t){var n=!1;e.addEventListener("beforeload",(function(e){if(e.target===t)n=!0;else if(!e.target.hasAttribute("nomodule")||!n)return;e.preventDefault()}),!0),t.type="module",t.src=".",e.head.appendChild(t),t.remove()}}();</script>
     <script nomodule crossorigin id="vite-legacy-polyfill" src="/assets/polyfills-legacy-CR1oT-cq.js"></script>
-    <script nomodule crossorigin id="vite-legacy-entry" data-src="/assets/index-legacy-CF0v9CKZ.js">System.import(document.getElementById('vite-legacy-entry').getAttribute('data-src'))</script>
+    <script nomodule crossorigin id="vite-legacy-entry" data-src="/assets/index-legacy-CjZpvRED.js">System.import(document.getElementById('vite-legacy-entry').getAttribute('data-src'))</script>
   </body>
 </html>

@@ -15,6 +15,129 @@ const scoreboardCache = new Map<string, ScoreboardCache>();
 const summaryCache = new Map<string, { data: GameSummaryResponse; timestamp: number }>();
 let standingsCache: { data: ConferenceStandings[]; timestamp: number } | null = null;
 
+const ESPN_HEADERS: Record<string, string> = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  'Accept': 'application/json, text/plain, */*',
+  'Accept-Language': 'en-US,en;q=0.9',
+  'Referer': 'https://www.espn.com/',
+  'Origin': 'https://www.espn.com'
+};
+
+async function fetchEspnJson(url: string): Promise<{ data: any | null; ok: boolean }> {
+  try {
+    const res = await fetch(url, {
+      headers: ESPN_HEADERS,
+      signal: AbortSignal.timeout(10000)
+    });
+    if (!res.ok) {
+      console.warn(`[ESPN] ${res.status} ${res.statusText} for ${url}`);
+      return { data: null, ok: false };
+    }
+    const data = await res.json();
+    return { data, ok: true };
+  } catch (err: any) {
+    console.warn(`[ESPN] Fetch failed for ${url}:`, err?.message || err);
+    return { data: null, ok: false };
+  }
+}
+
+function extractAbbrFromLogoOrName(logoUrl: string | undefined, name: string): string {
+  const match = (logoUrl || '').match(/\/scoreboard\/([a-z0-9]+)\.png/i);
+  if (match?.[1]) return match[1].toUpperCase();
+  const words = (name || '').trim().split(/\s+/);
+  const last = words[words.length - 1] || name || 'TBD';
+  return last.slice(0, 3).toUpperCase();
+}
+
+function buildFallbackGamesFromStreams(streamsList: any[], league: 'NBA' | 'NFL'): ScoreboardGame[] {
+  const defaultColor = league === 'NBA' ? '#f97316' : '#013369';
+  return streamsList
+    .filter((s: any) => {
+      const streamLeague = String(s.league || '').toUpperCase();
+      if (streamLeague !== league) return false;
+      return Boolean(s.team1?.name && s.team2?.name);
+    })
+    .map((s: any) => {
+      const awayName = s.team1?.name || 'Away Team';
+      const homeName = s.team2?.name || 'Home Team';
+      const awayLogo = s.team1?.logo || '';
+      const homeLogo = s.team2?.logo || '';
+      const awayAbbr = extractAbbrFromLogoOrName(awayLogo, awayName);
+      const homeAbbr = extractAbbrFromLogoOrName(homeLogo, homeName);
+
+      const isLive = Boolean(
+        s.is_live ||
+        s.status === 'live' ||
+        (Array.isArray(s.live_sources) && s.live_sources.length > 0)
+      );
+      const state: 'pre' | 'in' | 'post' = s.status === 'ended' ? 'post' : (isLive ? 'in' : 'pre');
+      const gameDate = s.match_timestamp ? new Date(s.match_timestamp * 1000) : new Date();
+
+      let displayDetail = state === 'post' ? 'Final' : (isLive ? 'LIVE' : 'Upcoming');
+      if (state === 'pre') {
+        try {
+          displayDetail = gameDate.toLocaleTimeString('en-US', {
+            timeZone: 'America/New_York',
+            hour: 'numeric',
+            minute: '2-digit',
+            hour12: true
+          }) + ' ET';
+        } catch {
+          displayDetail = 'Upcoming';
+        }
+      }
+
+      const streamKey = s.stream_key || `${slugify(awayName)}-vs-${slugify(homeName)}`;
+      const awayTeam: CompetitorTeam = {
+        id: `${league.toLowerCase()}-away-${slugify(awayName)}`,
+        name: awayName.split(/\s+/).pop() || awayName,
+        displayName: awayName,
+        shortDisplayName: awayName.split(/\s+/).pop() || awayName,
+        abbreviation: awayAbbr,
+        logo: awayLogo,
+        color: defaultColor,
+        score: 0
+      };
+      const homeTeam: CompetitorTeam = {
+        id: `${league.toLowerCase()}-home-${slugify(homeName)}`,
+        name: homeName.split(/\s+/).pop() || homeName,
+        displayName: homeName,
+        shortDisplayName: homeName.split(/\s+/).pop() || homeName,
+        abbreviation: homeAbbr,
+        logo: homeLogo,
+        color: defaultColor,
+        score: 0
+      };
+
+      return {
+        id: String(s.id || streamKey),
+        espnId: '',
+        date: gameDate.toISOString(),
+        name: `${awayName} at ${homeName}`,
+        shortName: `${awayAbbr} @ ${homeAbbr}`,
+        league,
+        status: {
+          state,
+          detail: displayDetail,
+          shortDetail: displayDetail,
+          isLive,
+          period: isLive ? 1 : 0,
+          clock: ''
+        },
+        awayTeam,
+        homeTeam,
+        stream: {
+          available: true,
+          isLive,
+          streamKey,
+          qualities: ['1080p', '720p', '2160p'],
+          viewers: s.viewers || 0,
+          streamData: s
+        }
+      };
+    });
+}
+
 function normalizeName(str: string): string {
   return (str || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 }
@@ -171,14 +294,16 @@ export async function getScoreboard(dateStr?: string): Promise<ScoreboardRespons
 
   let nbaEvents: any[] = [];
   let streamsList: any[] = [];
+  let espnOk = false;
 
   try {
     const [nbaRes, streamData] = await Promise.all([
-      fetch(espnNbaUrl, { headers: { 'User-Agent': 'Mozilla/5.0' } }).then(r => r.ok ? r.json() : { events: [] }).catch(() => ({ events: [] })),
+      fetchEspnJson(espnNbaUrl),
       getBasketballStreams().catch(() => ({ streams: [] })),
     ]);
 
-    nbaEvents = (nbaRes as any).events || [];
+    espnOk = nbaRes.ok;
+    nbaEvents = nbaRes.data?.events || [];
     streamsList = (streamData as any).streams || [];
   } catch (err: any) {
     console.warn('Scoreboard fetch error:', err.message);
@@ -389,6 +514,15 @@ export async function getScoreboard(dateStr?: string): Promise<ScoreboardRespons
     };
   }));
 
+  // Fallback to live streams when ESPN fails or returns nothing for today
+  if (games.length === 0 && isToday && streamsList.length > 0) {
+    const fallbackGames = buildFallbackGamesFromStreams(streamsList, 'NBA');
+    if (fallbackGames.length > 0) {
+      console.warn(`[Scoreboard] ESPN returned 0 NBA events (ok=${espnOk}); serving ${fallbackGames.length} games from stream feed.`);
+      games.push(...fallbackGames);
+    }
+  }
+
   // Sort: Finished games at the top (past games), then Live games, then Upcoming games
   games.sort((a, b) => {
     if (a.status.state === 'post' && b.status.state !== 'post') return -1;
@@ -418,7 +552,9 @@ export async function getScoreboard(dateStr?: string): Promise<ScoreboardRespons
     fromCache: false
   };
 
-  scoreboardCache.set(targetDate, { data: response, timestamp: now });
+  if (espnOk || games.length > 0) {
+    scoreboardCache.set(targetDate, { data: response, timestamp: now });
+  }
   return response;
 }
 
@@ -589,7 +725,8 @@ export async function getStandings(): Promise<ConferenceStandings[]> {
   }
 
   const res = await fetch('https://site.api.espn.com/apis/v2/sports/basketball/nba/standings', {
-    headers: { 'User-Agent': 'Mozilla/5.0' }
+    headers: ESPN_HEADERS,
+    signal: AbortSignal.timeout(10000)
   });
   if (!res.ok) throw new Error('Failed to fetch NBA standings');
 
@@ -681,14 +818,16 @@ export async function getNflScoreboard(dateStr?: string): Promise<ScoreboardResp
 
   let nflEvents: any[] = [];
   let streamsList: any[] = [];
+  let espnOk = false;
 
   try {
     const [nflRes, streamData] = await Promise.all([
-      fetch(espnNflUrl, { headers: { 'User-Agent': 'Mozilla/5.0' } }).then(r => r.ok ? r.json() : { events: [] }).catch(() => ({ events: [] })),
+      fetchEspnJson(espnNflUrl),
       getFootballStreams().catch(() => ({ streams: [] }))
     ]);
 
-    nflEvents = (nflRes as any).events || [];
+    espnOk = nflRes.ok;
+    nflEvents = nflRes.data?.events || [];
     streamsList = (streamData as any).streams || [];
   } catch (err: any) {
     console.warn('NFL Scoreboard fetch error:', err.message);
@@ -862,6 +1001,15 @@ export async function getNflScoreboard(dateStr?: string): Promise<ScoreboardResp
     };
   });
 
+  // Fallback to live streams when ESPN fails or returns nothing for today
+  if (games.length === 0 && isToday && streamsList.length > 0) {
+    const fallbackGames = buildFallbackGamesFromStreams(streamsList, 'NFL');
+    if (fallbackGames.length > 0) {
+      console.warn(`[Scoreboard] ESPN returned 0 NFL events (ok=${espnOk}); serving ${fallbackGames.length} games from stream feed.`);
+      games.push(...fallbackGames);
+    }
+  }
+
   const parsedYear = targetDate.slice(0, 4);
   const parsedMonth = targetDate.slice(4, 6);
   const parsedDay = targetDate.slice(6, 8);
@@ -881,7 +1029,9 @@ export async function getNflScoreboard(dateStr?: string): Promise<ScoreboardResp
     fromCache: false
   };
 
-  nflScoreboardCache.set(targetDate, { data: result, timestamp: now });
+  if (espnOk || games.length > 0) {
+    nflScoreboardCache.set(targetDate, { data: result, timestamp: now });
+  }
   return result;
 }
 

@@ -4,7 +4,7 @@ import Hls from 'hls.js';
 import { 
   Play, Pause, Volume2, VolumeX, Maximize2, Minimize2, 
   RefreshCw, AlertCircle,
-  Settings, Check, Tv
+  Settings, Check, Tv, Info
 } from 'lucide-react';
 import type { Stream } from '../types/stream.ts';
 
@@ -297,23 +297,17 @@ export const CourtsidePlayer: React.FC<CourtsidePlayerProps> = ({
     // Clear watchdog timer
     if (watchdogTimerRef.current) clearTimeout(watchdogTimerRef.current);
 
-    // Watchdog: If playback does not start within 18 seconds, try quality fallback or alert
+    // Watchdog: Allow up to 35s for cold stream resolution & initial buffer before alerting
     watchdogTimerRef.current = setTimeout(() => {
       if (video.paused && video.readyState === 0) {
         console.warn('Playback watchdog timeout fired for', stream.stream_key, selectedQuality);
-        const alternate = availableQualities.find((q) => q !== selectedQuality);
-        if (alternate) {
-          console.log(`Watchdog attempting quality fallback to ${alternate}...`);
-          onQualityChange(alternate);
-        } else {
-          setIsLoading(false);
-          setHasError(true);
-          setErrorMessage('Stream feed is connecting. Tap Retry Feed to reconnect.');
-        }
+        setIsLoading(false);
+        setHasError(true);
+        setErrorMessage('Stream feed is connecting. Tap Retry Feed to reconnect.');
       } else {
         setIsLoading(false);
       }
-    }, 18000);
+    }, 35000);
 
     // Destroy existing Hls instance
     if (hlsRef.current) {
@@ -338,10 +332,12 @@ export const CourtsidePlayer: React.FC<CourtsidePlayerProps> = ({
     // 1. Check if Hls.js is supported
     if (Hls.isSupported()) {
       const tvConfig = getTvHlsConfig(isTv);
-      const ultraLow = !isTv && typeof window !== 'undefined' && localStorage.getItem('bss_low_latency') === 'true';
+      let mediaErrorRecoveries = 0;
+      let lastStallNudgeAt = 0;
+
       const hls = new Hls({
         enableWorker: tvConfig.enableWorker,
-        lowLatencyMode: ultraLow,
+        lowLatencyMode: false, // Strict: never vary playback rate, keeps audio and video strictly in sync
         startFragPrefetch: true, // Download initial video chunk immediately for instant playback
         backBufferLength: tvConfig.backBufferLength,
         maxBufferLength: tvConfig.maxBufferLength,
@@ -350,12 +346,20 @@ export const CourtsidePlayer: React.FC<CourtsidePlayerProps> = ({
         liveSyncDurationCount: tvConfig.liveSyncDurationCount,
         liveMaxLatencyDurationCount: tvConfig.liveMaxLatencyDurationCount,
         liveDurationInfinity: true,
+        maxAudioFramesDrift: 2, // Tolerates minor live TS A/V PTS jitter without micro-stutters
+        forceKeyFrameOnDiscontinuity: true,
+        stretchShortVideoTrack: false,
+        progressive: false, // Demux full frames before MSE append to guarantee perfect PTS timestamp alignment
         nudgeOffset: tvConfig.nudgeOffset,
         nudgeMaxRetry: tvConfig.nudgeMaxRetry,
-        maxBufferHole: 0.8,
+        maxBufferHole: 0.5, // Smoothly jump small PTS gaps in live sports feeds
         highBufferWatchdogPeriod: 2,
-        fragLoadingRetryDelay: 600,
-        manifestLoadingRetryDelay: 600,
+        fragLoadingRetryDelay: 800,
+        fragLoadingMaxRetryTimeout: 16000,
+        manifestLoadingRetryDelay: 800,
+        manifestLoadingMaxRetryTimeout: 12000,
+        levelLoadingRetryDelay: 800,
+        levelLoadingMaxRetryTimeout: 12000,
         fragLoadingMaxRetry: tvConfig.fragLoadingMaxRetry,
         manifestLoadingMaxRetry: tvConfig.manifestLoadingMaxRetry,
         levelLoadingMaxRetry: 6,
@@ -397,23 +401,48 @@ export const CourtsidePlayer: React.FC<CourtsidePlayerProps> = ({
 
       hls.on(Hls.Events.FRAG_LOADED, () => {
         markStarted();
+        retryCountRef.current = 0;
+        mediaErrorRecoveries = 0;
       });
 
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (!data.fatal) {
+          // Proactively recover from non-fatal buffer stalls so playback doesn't freeze
+          if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR && !video.paused) {
+            const now = Date.now();
+            if (now - lastStallNudgeAt > 3000) {
+              lastStallNudgeAt = now;
+              const buffered = video.buffered;
+              for (let i = 0; i < buffered.length; i++) {
+                if (buffered.start(i) > video.currentTime + 0.05) {
+                  video.currentTime = buffered.start(i) + 0.05;
+                  return;
+                }
+              }
+              hls.startLoad();
+            }
+          }
           return;
         }
 
         console.warn('HLS.js fatal event error:', data.type, data.details);
-        if (retryCountRef.current < (isTv ? 3 : 5)) {
+        const maxSoftRetries = isTv ? 3 : 5;
+        if (retryCountRef.current < maxSoftRetries) {
           retryCountRef.current += 1;
-          const delay = Math.min(retryCountRef.current * 1000, 3000);
+          const delay = Math.min(retryCountRef.current * 1000, 4000);
           setTimeout(() => {
             if (!hlsRef.current) return;
             if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
               hls.startLoad();
             } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+              mediaErrorRecoveries += 1;
+              if (mediaErrorRecoveries >= 2) {
+                hls.swapAudioCodec();
+              }
               hls.recoverMediaError();
+            } else {
+              hls.loadSource(targetUrl);
+              hls.startLoad();
             }
           }, delay);
         } else if (isTv && video.canPlayType('application/vnd.apple.mpegurl')) {
@@ -437,20 +466,15 @@ export const CourtsidePlayer: React.FC<CourtsidePlayerProps> = ({
         } else {
           if (watchdogTimerRef.current) clearTimeout(watchdogTimerRef.current);
 
-          const alternate = availableQualities.find((q) => q !== selectedQuality);
-          if (alternate) {
-            console.log(`Auto-failover to alternative ${alternate} stream variant...`);
-            hls.destroy();
-            hlsRef.current = null;
-            onQualityChange(alternate);
-            return;
-          }
-
           if (retryCountRef.current < 8) {
             retryCountRef.current += 1;
-            console.log('[CourtsidePlayer] Reloading stream source...');
-            hls.loadSource(targetUrl);
-            hls.startLoad();
+            const reloadDelay = Math.min((retryCountRef.current - maxSoftRetries + 1) * 1500, 4000);
+            console.log('[CourtsidePlayer] Reloading stream source in', reloadDelay, 'ms...');
+            setTimeout(() => {
+              if (!hlsRef.current) return;
+              hls.loadSource(targetUrl);
+              hls.startLoad();
+            }, reloadDelay);
             return;
           }
 
@@ -499,10 +523,6 @@ export const CourtsidePlayer: React.FC<CourtsidePlayerProps> = ({
 
       video.addEventListener('error', () => {
         if (watchdogTimerRef.current) clearTimeout(watchdogTimerRef.current);
-        if (selectedQuality === '1080p' && availableQualities.includes('720p')) {
-          onQualityChange('720p');
-          return;
-        }
         setHasError(true);
         setErrorMessage('Coverage is preparing or reconnecting. Retrying automatically...');
         setIsLoading(false);
@@ -554,8 +574,6 @@ export const CourtsidePlayer: React.FC<CourtsidePlayerProps> = ({
       setIsPlaying(false);
       setIsBuffering(false);
     };
-    let stallCounter = 0;
-    let lastStallTime = 0;
     const onWaiting = () => {
       // If stream has already started playing, show subtle buffer indicator without covering video
       if (hasStartedPlayingRef.current) {
@@ -563,23 +581,18 @@ export const CourtsidePlayer: React.FC<CourtsidePlayerProps> = ({
       } else {
         setIsLoading(true);
       }
-      const now = Date.now();
-      if (now - lastStallTime < 15000) {
-        stallCounter++;
-        if (stallCounter >= 4 && selectedQuality === '1080p' && availableQualities.includes('720p')) {
-          console.log('[CourtsidePlayer] Repeated buffer stall detected, auto-adapting to 720p for smooth stream');
-          onQualityChange('720p');
-          stallCounter = 0;
-        }
-      } else {
-        stallCounter = 1;
-      }
-      lastStallTime = now;
     };
     const onPlaying = () => {
       setIsLoading(false);
       setIsBuffering(false);
       hasStartedPlayingRef.current = true;
+    };
+
+    // Lock playback rate strictly to 1.0 to prevent audio time-stretching / A/V desync
+    const onRateChange = () => {
+      if (video.playbackRate !== 1.0) {
+        video.playbackRate = 1.0;
+      }
     };
 
     const onWebkitBegin = () => setIsFullscreen(true);
@@ -589,6 +602,7 @@ export const CourtsidePlayer: React.FC<CourtsidePlayerProps> = ({
     video.addEventListener('pause', onPause);
     video.addEventListener('waiting', onWaiting);
     video.addEventListener('playing', onPlaying);
+    video.addEventListener('ratechange', onRateChange);
     video.addEventListener('webkitbeginfullscreen', onWebkitBegin);
     video.addEventListener('webkitendfullscreen', onWebkitEnd);
 
@@ -605,6 +619,7 @@ export const CourtsidePlayer: React.FC<CourtsidePlayerProps> = ({
       video.removeEventListener('pause', onPause);
       video.removeEventListener('waiting', onWaiting);
       video.removeEventListener('playing', onPlaying);
+      video.removeEventListener('ratechange', onRateChange);
       video.removeEventListener('webkitbeginfullscreen', onWebkitBegin);
       video.removeEventListener('webkitendfullscreen', onWebkitEnd);
       document.removeEventListener('fullscreenchange', onFullscreenChange);
@@ -766,24 +781,31 @@ export const CourtsidePlayer: React.FC<CourtsidePlayerProps> = ({
   return (
     <div className="w-full flex flex-col space-y-2.5">
       {/* Top Header Status */}
-      <div className="flex items-center justify-end space-x-1.5 px-0.5">
-        {isSamsung && (
-          <div className="flex items-center space-x-1 bg-amber-50 border border-amber-200/80 px-2 py-0.5 rounded-full">
-            <Tv className="w-3 h-3 text-amber-600" />
-            <span className="text-[10px] font-bold text-amber-700">Samsung TV Ready</span>
-          </div>
-        )}
-        {stream.is_live ? (
-          <div className="flex items-center space-x-1.5 bg-red-50 border border-red-200/80 px-2.5 py-0.5 rounded-full">
-            <span className="w-1.5 h-1.5 rounded-full bg-red-600 animate-pulse"></span>
-            <span className="text-[10px] font-semibold tracking-wider text-red-600 uppercase">LIVE</span>
-          </div>
-        ) : (
-          <div className="flex items-center space-x-1.5 bg-gray-100 border border-gray-200 px-2.5 py-0.5 rounded-full">
-            <span className="w-1.5 h-1.5 rounded-full bg-gray-500"></span>
-            <span className="text-[10px] font-semibold tracking-wider text-gray-500 uppercase">SCHEDULED</span>
-          </div>
-        )}
+      <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 px-0.5">
+        <div />
+        <div className="flex items-center justify-center space-x-1.5 text-center text-[11px] sm:text-xs italic text-gray-400 dark:text-neutral-500">
+          <Info className="w-3 h-3 shrink-0" />
+          <span>Note: Allow the stream to load. May take up to 30 seconds.</span>
+        </div>
+        <div className="flex items-center justify-end space-x-1.5">
+          {isSamsung && (
+            <div className="flex items-center space-x-1 bg-amber-50 border border-amber-200/80 px-2 py-0.5 rounded-full">
+              <Tv className="w-3 h-3 text-amber-600" />
+              <span className="text-[10px] font-bold text-amber-700">Samsung TV Ready</span>
+            </div>
+          )}
+          {stream.is_live ? (
+            <div className="flex items-center space-x-1.5 bg-red-50 border border-red-200/80 px-2.5 py-0.5 rounded-full">
+              <span className="w-1.5 h-1.5 rounded-full bg-red-600 animate-pulse"></span>
+              <span className="text-[10px] font-semibold tracking-wider text-red-600 uppercase">LIVE</span>
+            </div>
+          ) : (
+            <div className="flex items-center space-x-1.5 bg-gray-100 border border-gray-200 px-2.5 py-0.5 rounded-full">
+              <span className="w-1.5 h-1.5 rounded-full bg-gray-500"></span>
+              <span className="text-[10px] font-semibold tracking-wider text-gray-500 uppercase">SCHEDULED</span>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Main Video Viewport (Light/Clean Styled Container) */}

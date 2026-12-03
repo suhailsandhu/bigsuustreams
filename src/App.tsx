@@ -16,6 +16,7 @@ import { LegalModal } from './components/LegalModal.tsx';
 import { ProfileModal } from './components/ProfileModal.tsx';
 import { ReportProblemButton } from './components/ReportProblemButton.tsx';
 import { UpdatingScreen } from './components/UpdatingScreen.tsx';
+import { ShutdownNoticeModal } from './components/ShutdownNoticeModal.tsx';
 import { trackPageView, updateCurrentStream } from './utils/analyticsClient.ts';
 import { findTeamByQuery } from './data/nbaTeams.ts';
 import { isSmartTv } from './utils/tvDetector.ts';
@@ -172,6 +173,23 @@ export const App: React.FC = () => {
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [showReportModal, setShowReportModal] = useState(false);
   const [settingsTick, setSettingsTick] = useState(0);
+
+  // Main-site shutdown notice (never shown on Render *.onrender.com or localhost unless ?preview-shutdown=1)
+  const [showShutdownNotice, setShowShutdownNotice] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('preview-shutdown') === '1') return true;
+      if (sessionStorage.getItem('bss_shutdown_notice_dismissed') === '1') return false;
+      const host = window.location.hostname.toLowerCase();
+      if (!host || host === 'localhost' || host === '127.0.0.1' || host.endsWith('.onrender.com')) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  });
 
   // Dynamic Theme & Density reactivity on settings change
   useEffect(() => {
@@ -1055,6 +1073,17 @@ export const App: React.FC = () => {
       {isSiteUpdating && (
         <UpdatingScreen onBackOnline={() => window.location.reload()} />
       )}
+
+      {/* Main-Site Shutdown Notice Modal */}
+      <ShutdownNoticeModal
+        isOpen={showShutdownNotice}
+        onClose={() => {
+          try {
+            sessionStorage.setItem('bss_shutdown_notice_dismissed', '1');
+          } catch {}
+          setShowShutdownNotice(false);
+        }}
+      />
     </div>
   );
 };

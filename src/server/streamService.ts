@@ -333,6 +333,7 @@ export interface StreamTargetRecord {
   qStr: string;
   expires: number;
   segmentMap?: Map<string, string>;
+  orderedSegments?: string[];
 }
 
 export const streamTargetMap = new Map<string, StreamTargetRecord>();
@@ -401,15 +402,14 @@ export async function resolveViaTor(
   preferredQuality: string = '1080p',
   directSuffix: string = '',
   hintEmbedUrl: string = '',
-  timeoutSec: number = 6
+  timeoutSec: number = 3
 ): Promise<TorResolutionResult | null> {
   if (process.platform !== 'linux') return null;
   try {
     const catCandidates = sportCategory === 'football' ? ['football', 'basketball'] : ['basketball', 'football'];
-    const sufCandidates = Array.from(new Set([directSuffix, preferredQuality, '1080p', '1080p2', '720p', '720p2', ''])).filter(s => s !== undefined);
+    const sufCandidates = Array.from(new Set([directSuffix, preferredQuality, '1080p', '720p', '1080p2'])).filter(Boolean);
 
     let tokens: Record<string, any> | null = null;
-    let foundCat = sportCategory;
 
     // Try hint embed URL first if provided
     if (hintEmbedUrl) {
@@ -442,7 +442,6 @@ export async function resolveViaTor(
               const jsonEnd = html.indexOf('};', jsonStart) + 1;
               if (jsonStart !== -1 && jsonEnd > jsonStart) {
                 tokens = JSON.parse(html.substring(jsonStart, jsonEnd));
-                foundCat = cat;
                 break embedLoop;
               }
             }
@@ -455,15 +454,15 @@ export async function resolveViaTor(
 
     let sName = 'externalcdn';
     try {
-      const keyCmd = `curl -s -m 3 -x socks5h://127.0.0.1:9050 "https://strmfree.st/get-stream-key/${streamKey}"`;
-      const { stdout: keyOut } = await execAsync(keyCmd, { timeout: 4000 });
+      const keyCmd = `curl -s -m 2 -x socks5h://127.0.0.1:9050 "https://strmfree.st/get-stream-key/${streamKey}"`;
+      const { stdout: keyOut } = await execAsync(keyCmd, { timeout: 3000 });
       const keyData = JSON.parse(keyOut);
       if (keyData?.server_name) sName = keyData.server_name;
     } catch {}
 
     const detectedPrefix = sName === 'externalcdn' ? '/live-externalcdn/' : (sName !== 'origin' ? '/live-cdn/' : '/live/');
     const candidatePrefixes = Array.from(new Set([detectedPrefix, '/live-externalcdn/', '/live-cdn/', '/live/']));
-    const candidateQualities = Array.from(new Set([directSuffix, preferredQuality, '1080p', '1080p2', '720p', '720p2', '2160p'])).filter(Boolean);
+    const candidateQualities = Array.from(new Set([directSuffix, preferredQuality, '1080p', '720p', '1080p2'])).filter(Boolean);
 
     for (const testPrefix of candidatePrefixes) {
       for (const testSuf of candidateQualities) {
@@ -474,7 +473,7 @@ export async function resolveViaTor(
         const qStr = `?_t=${p._t}&_e=${p._e}&_n=${p._n}`;
         const m3u8Url = `https://strmfree.st${testPrefix}${streamKey}${testSuf}/index.m3u8${qStr}`;
 
-        const txt = await fetchManifestViaTor(m3u8Url, 4);
+        const txt = await fetchManifestViaTor(m3u8Url, 3);
         if (txt && txt.includes('#EXTM3U')) {
           return {
             rawM3u8Text: txt,
@@ -522,8 +521,8 @@ export async function resolveHlsStream(
     const cacheKey = `${streamKey}:${quality}`;
     const cachedTarget = tokenCacheMap.get(cacheKey);
 
-    // 1. FAST CACHE HIT (< 2500ms): Return active parsed manifest immediately (<1ms)
-    if (cachedTarget && cachedTarget.resolvedHls && (now - (cachedTarget.lastM3u8Time || 0) < 2500)) {
+    // 1. FAST CACHE HIT (< 900ms): Coalesce bursty playlist polls without serving stale live segments
+    if (cachedTarget && cachedTarget.resolvedHls && (now - (cachedTarget.lastM3u8Time || 0) < 900)) {
       return cachedTarget.resolvedHls;
     }
 
@@ -537,7 +536,7 @@ export async function resolveHlsStream(
       isExternal = false;
 
       const qKey = activeVariantSuffix.replace(/\d+$/, '');
-      const p = tokens[qKey] || tokens[quality] || tokens['1080p'] || Object.values(tokens)[0];
+      const p = tokens[qKey] || tokens[quality] || Object.values(tokens)[0];
       const qStr = p ? `?_t=${p._t}&_e=${p._e}&_n=${p._n}` : '';
       const v = `${streamKey}${activeVariantSuffix}`;
       const fastUrl = `${workingHost}${pathPrefix}${v}/index.m3u8${qStr}`;
@@ -549,7 +548,7 @@ export async function resolveHlsStream(
         }
         if (!txt) {
           const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 2500);
+          const timeoutId = setTimeout(() => controller.abort(), 5000);
           const res = await fetch(fastUrl, {
             signal: controller.signal,
             headers: {
@@ -784,7 +783,7 @@ export async function resolveHlsStream(
 
       if (!foundWorkingFeed && !rawM3u8Text && !isExternal && process.platform === 'linux') {
         const altCategory = sportCategory === 'football' ? 'basketball' : 'football';
-        const torRes = await resolveViaTor(streamKey, altCategory, quality, discoveredSuffix, discoveredEmbedUrl);
+        const torRes = await resolveViaTor(streamKey, altCategory, quality, activeVariantSuffix);
         if (torRes) {
           tokens = torRes.tokens;
           workingHost = torRes.workingHost;
@@ -833,6 +832,7 @@ export async function resolveHlsStream(
     // Retain existing segment map so in-flight chunks are never dropped
     const existingRecord = streamTargetMap.get(streamHash);
     const segmentMap = existingRecord?.segmentMap || new Map<string, string>();
+    const orderedSegments: string[] = [];
 
     const m3u8Text = rawM3u8Text.split('\n').map(line => {
       const trimmed = line.trim();
@@ -866,17 +866,25 @@ export async function resolveHlsStream(
         }
       }
 
-      // Upstream CDN protocol fix: cdn*.strmfree.* nodes are HTTP-only (HTTPS throws ERR_SSL_WRONG_VERSION_NUMBER)
-      if (fullSegmentUrl.includes('strmfree') && fullSegmentUrl.startsWith('https://cdn')) {
+      // Upstream CDN protocol fix: cdn*.strmfree.* / cdn*.streamfree.* nodes are HTTP-only
+      if ((fullSegmentUrl.includes('strmfree') || fullSegmentUrl.includes('streamfree')) && fullSegmentUrl.startsWith('https://cdn')) {
         fullSegmentUrl = fullSegmentUrl.replace('https://', 'http://');
       }
 
       // STABLE SEGMENT IDENTIFIER: exact segment file/token name WITHOUT dynamic s1_/s2_ prefix!
       const segKey = trimmed.split('?')[0].split('/').pop()?.replace(/[^a-zA-Z0-9_.-]/g, '') || 'chunk.ts';
       segmentMap.set(segKey, fullSegmentUrl);
+      orderedSegments.push(segKey);
 
       return `/api/stream/chunk/${streamHash}/${segKey}`;
     }).join('\n');
+
+    // Cap segmentMap size to prevent unbounded memory growth over multi-hour games
+    while (segmentMap.size > 150) {
+      const oldestKey = segmentMap.keys().next().value;
+      if (oldestKey === undefined) break;
+      segmentMap.delete(oldestKey);
+    }
 
     streamTargetMap.set(streamHash, {
       baseUrl,
@@ -886,7 +894,8 @@ export async function resolveHlsStream(
       embedUrl: `${workingHost}/embed/${sportCategory}/${streamKey}${activeVariantSuffix}`,
       qStr,
       expires: Date.now() + 3600000, // 1 hour validity
-      segmentMap
+      segmentMap,
+      orderedSegments
     });
 
     const result: ResolvedHls = {
@@ -915,9 +924,11 @@ export async function resolveHlsStream(
   })();
 
   inflightResolutions.set(inflightKey, resolvePromise);
-  resolvePromise.finally(() => {
-    inflightResolutions.delete(inflightKey);
-  });
+  resolvePromise
+    .catch(() => {})
+    .finally(() => {
+      inflightResolutions.delete(inflightKey);
+    });
 
   return resolvePromise;
 }

@@ -270,15 +270,16 @@ class AutonomousWatchdog {
 
       watchItem.minutesUntilStart = diffMinutes;
 
-      // PREGAME PREPARATION TRIGGER:
-      // When game is 35 minutes or closer to start, or already live/tipoff passed:
-      const shouldPrepare = diffMinutes <= 35;
+      // PREGAME & LIVE PREPARATION TRIGGER:
+      // When game is 45 minutes or closer to start, or already live/tipoff passed:
+      const shouldPrepare = diffMinutes <= 45 || g.isLive;
 
       // Intelligent backoff cooldown:
-      // If ready: re-verify every 15 minutes (900,000 ms)
-      // If pending/error: wait at least 5 minutes (300,000 ms) before retrying to prevent CPU saturation
+      // Active live games: check every 60 seconds so tokens and manifests are permanently hot in RAM
+      // Pregame ready: check every 3 minutes
+      // Pending: check every 2 minutes
       const timeSinceLastCheck = now - watchItem.lastCheckedAt;
-      const minInterval = watchItem.status === 'ready' ? 900000 : 300000;
+      const minInterval = g.isLive ? 60000 : (watchItem.status === 'ready' ? 180000 : 120000);
       if (shouldPrepare && timeSinceLastCheck > minInterval) {
         watchItem.lastCheckedAt = now;
         const sportCategory = g.sport === 'nfl' ? 'football' : 'basketball';
